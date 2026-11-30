@@ -2,6 +2,7 @@
 #include <ctype.h>
 #include <stdint.h>
 #include <string.h>
+#include "esp_task_wdt.h"
 
 // CONFIGURATION
 #define STATUS_PIN 2
@@ -72,6 +73,10 @@ unsigned long lockoutStartTime = 0;
 // TIMING
 unsigned long lastUptimePrint = 0;
 
+// WATCHDOG
+const uint32_t WATCHDOG_TIMEOUT_MS = 10000;
+bool watchdogReady = false;
+
 // FUNCTION DECLARATIONS
 void processSerialInput();
 void processCommand(char* commandLine);
@@ -103,10 +108,72 @@ void printTimestamp(unsigned long timestamp);
 char* getNextToken(char*& cursor);
 void resetStatistics();
 
+void setupWatchdog();
+
+// WATCHDOG SETUP
+void setupWatchdog() {
+
+    esp_task_wdt_config_t watchdogConfig = {};
+
+    watchdogConfig.timeout_ms = WATCHDOG_TIMEOUT_MS;
+
+    // Watchdog monitors the Arduino loop task.
+    watchdogConfig.idle_core_mask = 0;
+
+    // Reset ESP32 if the watchdog timeout occurs.
+    watchdogConfig.trigger_panic = true;
+
+    esp_err_t result = esp_task_wdt_init(&watchdogConfig);
+
+    if (result == ESP_ERR_INVALID_STATE) {
+
+        // TWDT is already initialized by ESP-IDF.
+        // Reconfigure it with our timeout.
+        result = esp_task_wdt_reconfigure(&watchdogConfig);
+    }
+
+    if (result != ESP_OK) {
+
+        Serial.print("Watchdog configuration failed. Error: ");
+        Serial.println((int)result);
+
+        watchdogReady = false;
+
+        return;
+    }
+
+    // Subscribe the current task (Arduino loopTask).
+    result = esp_task_wdt_add(NULL);
+
+    if (result == ESP_ERR_INVALID_STATE) {
+
+        // The current task is already subscribed.
+        watchdogReady = true;
+
+    } else if (result == ESP_OK) {
+
+        watchdogReady = true;
+
+    } else {
+
+        Serial.print("Watchdog subscription failed. Error: ");
+        Serial.println((int)result);
+
+        watchdogReady = false;
+
+        return;
+    }
+
+    Serial.println("Task Watchdog: ACTIVE");
+    Serial.println("Watchdog timeout: 10 seconds");
+}
+
 // SETUP
 void setup() {
 
     Serial.begin(115200);
+
+    setupWatchdog();
 
     pinMode(STATUS_PIN, OUTPUT);
     pinMode(SENSOR_PIN, INPUT_PULLUP);
@@ -156,6 +223,11 @@ void loop() {
         lastUptimePrint = currentTime;
 
         printUptime();
+    }
+
+    // Feed the watchdog while the loop is running normally.
+    if (watchdogReady) {
+        esp_task_wdt_reset();
     }
 }
 
