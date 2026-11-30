@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "esp_task_wdt.h"
+#include <NimBLEDevice.h>
 
 // CONFIGURATION
 #define STATUS_PIN 2
@@ -77,6 +78,54 @@ unsigned long lastUptimePrint = 0;
 const uint32_t WATCHDOG_TIMEOUT_MS = 10000;
 bool watchdogReady = false;
 
+// BLUETOOTH LOW ENERGY
+const char BLE_DEVICE_NAME[] = "ESP32_SECURITY_SYSTEM";
+
+const char BLE_SERVICE_UUID[] =
+    "12345678-1234-1234-1234-1234567890AB";
+
+const char BLE_COMMAND_UUID[] =
+    "12345678-1234-1234-1234-1234567890AC";
+
+const char BLE_RESPONSE_UUID[] =
+    "12345678-1234-1234-1234-1234567890AD";
+
+const uint16_t BLE_RESPONSE_BUFFER_SIZE = 1024;
+const uint16_t BLE_MAX_NOTIFICATION_SIZE = 180;
+
+NimBLECharacteristic* bleResponseCharacteristic = nullptr;
+
+bool bleConnected = false;
+
+char bleCommandBuffer[INPUT_BUFFER_SIZE];
+bool bleCommandPending = false;
+
+char bleResponseBuffer[BLE_RESPONSE_BUFFER_SIZE];
+uint16_t bleResponseLength = 0;
+
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+
+// SERIAL AND BLE OUTPUT
+class DualOutput : public Print {
+
+public:
+
+    size_t write(uint8_t character) override {
+
+        Serial.write(character);
+
+        if (bleConnected &&
+            bleResponseLength < BLE_RESPONSE_BUFFER_SIZE) {
+
+            bleResponseBuffer[bleResponseLength++] = character;
+        }
+
+        return 1;
+    }
+};
+
+DualOutput systemOutput;
+
 // FUNCTION DECLARATIONS
 void processSerialInput();
 void processCommand(char* commandLine);
@@ -110,6 +159,10 @@ void resetStatistics();
 
 void setupWatchdog();
 
+void setupBLE();
+void processBLECommand();
+void flushBLEResponse();
+
 // WATCHDOG SETUP
 void setupWatchdog() {
 
@@ -134,8 +187,8 @@ void setupWatchdog() {
 
     if (result != ESP_OK) {
 
-        Serial.print("Watchdog configuration failed. Error: ");
-        Serial.println((int)result);
+       systemOutput.print("Watchdog configuration failed. Error: ");
+       systemOutput.println((int)result);
 
         watchdogReady = false;
 
@@ -156,16 +209,16 @@ void setupWatchdog() {
 
     } else {
 
-        Serial.print("Watchdog subscription failed. Error: ");
-        Serial.println((int)result);
+       systemOutput.print("Watchdog subscription failed. Error: ");
+       systemOutput.println((int)result);
 
         watchdogReady = false;
 
         return;
     }
 
-    Serial.println("Task Watchdog: ACTIVE");
-    Serial.println("Watchdog timeout: 10 seconds");
+   systemOutput.println("Task Watchdog: ACTIVE");
+   systemOutput.println("Watchdog timeout: 10 seconds");
 }
 
 // SETUP
@@ -174,6 +227,8 @@ void setup() {
     Serial.begin(115200);
 
     setupWatchdog();
+
+    setupBLE();
 
     pinMode(STATUS_PIN, OUTPUT);
     pinMode(SENSOR_PIN, INPUT_PULLUP);
@@ -188,27 +243,29 @@ void setup() {
 
     lastUptimePrint = millis();
 
-    Serial.println();
-    Serial.println("==============================");
-    Serial.println("   ESP32 SECURITY SYSTEM");
-    Serial.println("==============================");
+   systemOutput.println();
+   systemOutput.println("==============================");
+   systemOutput.println("   ESP32 SECURITY SYSTEM");
+   systemOutput.println("==============================");
 
-    Serial.println("System initialized!");
+   systemOutput.println("System initialized!");
 
-    Serial.println("Intrusion sensor: GPIO4");
-    Serial.println("Sensor status: READY");
+   systemOutput.println("Intrusion sensor: GPIO4");
+   systemOutput.println("Sensor status: READY");
 
     printHelp();
 
-    Serial.println("Current system state: DISARMED");
-    Serial.println("GPIO2 output: LOW");
-    Serial.println();
+   systemOutput.println("Current system state: DISARMED");
+   systemOutput.println("GPIO2 output: LOW");
+   systemOutput.println();
 }
 
 // MAIN LOOP
 void loop() {
 
     processSerialInput();
+
+    processBLECommand();
 
     processIntrusionSensor();
 
@@ -224,6 +281,8 @@ void loop() {
 
         printUptime();
     }
+
+    flushBLEResponse();
 
     // Feed the watchdog while the loop is running normally.
     if (watchdogReady) {
@@ -246,7 +305,7 @@ void processSerialInput() {
 
             if (inputOverflow) {
 
-                Serial.println("Error: command is too long!");
+               systemOutput.println("Error: command is too long!");
 
             } else if (inputIndex > 0) {
 
@@ -312,7 +371,7 @@ void processCommand(char* commandLine) {
     if (strcmp(command, "HELP") == 0) {
 
         if (argument != nullptr) {
-            Serial.println("Usage: HELP");
+           systemOutput.println("Usage: HELP");
             return;
         }
 
@@ -324,7 +383,7 @@ void processCommand(char* commandLine) {
     if (strcmp(command, "STATUS") == 0) {
 
         if (argument != nullptr) {
-            Serial.println("Usage: STATUS");
+           systemOutput.println("Usage: STATUS");
             return;
         }
 
@@ -336,7 +395,7 @@ void processCommand(char* commandLine) {
     if (strcmp(command, "LOG") == 0) {
 
         if (argument != nullptr) {
-            Serial.println("Usage: LOG");
+           systemOutput.println("Usage: LOG");
             return;
         }
 
@@ -348,13 +407,13 @@ void processCommand(char* commandLine) {
     if (strcmp(command, "TRIGGER") == 0) {
 
         if (argument != nullptr) {
-            Serial.println("Usage: TRIGGER");
+           systemOutput.println("Usage: TRIGGER");
             return;
         }
 
         if (currentState == DISARMED) {
 
-            Serial.println(
+           systemOutput.println(
                 "Cannot trigger alarm: system is DISARMED!"
             );
 
@@ -363,12 +422,12 @@ void processCommand(char* commandLine) {
 
         if (currentState == ALARM_TRIGGERED) {
 
-            Serial.println("Alarm is already triggered!");
+           systemOutput.println("Alarm is already triggered!");
 
             return;
         }
 
-        Serial.println("Simulated intrusion detected!");
+       systemOutput.println("Simulated intrusion detected!");
 
         totalIntrusionEvents++;
 
@@ -385,7 +444,7 @@ void processCommand(char* commandLine) {
             thirdArgument == nullptr ||
             fourthArgument != nullptr) {
 
-            Serial.println("Usage: RESET STATS <PIN>");
+           systemOutput.println("Usage: RESET STATS <PIN>");
             return;
         }
 
@@ -396,9 +455,9 @@ void processCommand(char* commandLine) {
             unsigned long remaining =
                 (LOCKOUT_DURATION - elapsed + 999) / 1000;
 
-            Serial.print("System locked. Try again in ");
-            Serial.print(remaining);
-            Serial.println(" seconds.");
+           systemOutput.print("System locked. Try again in ");
+           systemOutput.print(remaining);
+           systemOutput.println(" seconds.");
 
             return;
         }
@@ -420,8 +479,8 @@ void processCommand(char* commandLine) {
             thirdArgument != nullptr ||
             fourthArgument != nullptr) {
 
-            Serial.println("Authentication required!");
-            Serial.println("Usage: ARM <PIN> or DISARM <PIN>");
+           systemOutput.println("Authentication required!");
+           systemOutput.println("Usage: ARM <PIN> or DISARM <PIN>");
 
             return;
         }
@@ -433,9 +492,9 @@ void processCommand(char* commandLine) {
             unsigned long remaining =
                 (LOCKOUT_DURATION - elapsed + 999) / 1000;
 
-            Serial.print("System locked. Try again in ");
-            Serial.print(remaining);
-            Serial.println(" seconds.");
+           systemOutput.print("System locked. Try again in ");
+           systemOutput.print(remaining);
+           systemOutput.println(" seconds.");
 
             return;
         }
@@ -449,8 +508,8 @@ void processCommand(char* commandLine) {
             if (transitionTo(ARMED) &&
                 stableSensorState == LOW) {
 
-                Serial.println("Warning: intrusion sensor is ACTIVE!");
-                Serial.println("Physical intrusion detected on GPIO4!");
+               systemOutput.println("Warning: intrusion sensor is ACTIVE!");
+               systemOutput.println("Physical intrusion detected on GPIO4!");
 
                 totalIntrusionEvents++;
 
@@ -465,7 +524,7 @@ void processCommand(char* commandLine) {
         return;
     }
 
-    Serial.println("Unknown command! Type HELP for available commands.");
+   systemOutput.println("Unknown command! Type HELP for available commands.");
 }
 
 // TOKEN PARSER
@@ -493,12 +552,202 @@ char* getNextToken(char*& cursor) {
     return token;
 }
 
+// BLE SERVER CALLBACKS
+class SecurityBLEServerCallbacks : public NimBLEServerCallbacks {
+
+    void onConnect(
+        NimBLEServer* server,
+        NimBLEConnInfo& connInfo
+    ) override {
+
+        bleConnected = true;
+
+        systemOutput.println();
+        systemOutput.println("BLE client connected!");
+    }
+
+    void onDisconnect(
+        NimBLEServer* server,
+        NimBLEConnInfo& connInfo,
+        int reason
+    ) override {
+
+        bleConnected = false;
+
+        systemOutput.println();
+        systemOutput.println("BLE client disconnected!");
+
+        NimBLEDevice::startAdvertising();
+    }
+};
+
+
+// BLE COMMAND CALLBACKS
+class BLECommandCallbacks : public NimBLECharacteristicCallbacks {
+
+    void onWrite(
+        NimBLECharacteristic* characteristic,
+        NimBLEConnInfo& connInfo
+    ) override {
+
+        std::string value = characteristic->getValue();
+
+        if (value.empty() ||
+            value.length() >= INPUT_BUFFER_SIZE) {
+            return;
+        }
+
+        portENTER_CRITICAL(&bleMux);
+
+        if (!bleCommandPending) {
+
+            memcpy(
+                bleCommandBuffer,
+                value.data(),
+                value.length()
+            );
+
+            bleCommandBuffer[value.length()] = '\0';
+
+            bleCommandPending = true;
+        }
+
+        portEXIT_CRITICAL(&bleMux);
+    }
+};
+
+// BLE INITIALIZATION
+void setupBLE() {
+
+    NimBLEDevice::init(BLE_DEVICE_NAME);
+
+    NimBLEServer* server = NimBLEDevice::createServer();
+
+    server->setCallbacks(new SecurityBLEServerCallbacks());
+
+    NimBLEService* service =
+        server->createService(BLE_SERVICE_UUID);
+
+    // Command characteristic: Android writes commands here.
+    NimBLECharacteristic* commandCharacteristic =
+        service->createCharacteristic(
+            BLE_COMMAND_UUID,
+            NIMBLE_PROPERTY::WRITE |
+            NIMBLE_PROPERTY::WRITE_NR
+        );
+
+    commandCharacteristic->setCallbacks(
+        new BLECommandCallbacks()
+    );
+
+    // Response characteristic: ESP32 sends notifications here.
+    bleResponseCharacteristic =
+        service->createCharacteristic(
+            BLE_RESPONSE_UUID,
+            NIMBLE_PROPERTY::READ |
+            NIMBLE_PROPERTY::NOTIFY
+        );
+
+    bleResponseCharacteristic->setValue(
+        "ESP32 Security System ready"
+    );
+
+    NimBLEAdvertising* advertising =
+        NimBLEDevice::getAdvertising();
+
+    advertising->addServiceUUID(BLE_SERVICE_UUID);
+
+    advertising->start();
+
+    systemOutput.println("BLE initialized!");
+    systemOutput.println("BLE device name: ESP32_SECURITY_SYSTEM");
+    systemOutput.println("BLE advertising started!");
+}
+
+// BLE COMMAND PROCESSING
+void processBLECommand() {
+
+    char command[INPUT_BUFFER_SIZE];
+
+    bool commandAvailable = false;
+
+    portENTER_CRITICAL(&bleMux);
+
+    if (bleCommandPending) {
+
+        strncpy(
+            command,
+            bleCommandBuffer,
+            INPUT_BUFFER_SIZE
+        );
+
+        command[INPUT_BUFFER_SIZE - 1] = '\0';
+
+        bleCommandPending = false;
+
+        commandAvailable = true;
+    }
+
+    portEXIT_CRITICAL(&bleMux);
+
+    if (commandAvailable) {
+
+        systemOutput.println();
+        systemOutput.println("BLE command received:");
+
+        processCommand(command);
+    }
+}
+
+
+// BLE RESPONSE NOTIFICATIONS
+void flushBLEResponse() {
+
+    if (bleResponseLength == 0) {
+        return;
+    }
+
+    if (!bleConnected ||
+        bleResponseCharacteristic == nullptr) {
+
+        bleResponseLength = 0;
+        return;
+    }
+
+    uint16_t offset = 0;
+
+    while (offset < bleResponseLength) {
+
+        uint16_t chunkSize =
+            bleResponseLength - offset;
+
+        if (chunkSize > BLE_MAX_NOTIFICATION_SIZE) {
+            chunkSize = BLE_MAX_NOTIFICATION_SIZE;
+        }
+
+        bleResponseCharacteristic->setValue(
+            (uint8_t*)(bleResponseBuffer + offset),
+            chunkSize
+        );
+
+        bleResponseCharacteristic->notify();
+
+        offset += chunkSize;
+
+        delay(10);
+    }
+
+    bleResponseLength = 0;
+}
+
+
+
 // PIN AUTHENTICATION
 bool authenticatePIN(const char* enteredPIN) {
 
     if (!isValidPINFormat(enteredPIN)) {
 
-        Serial.println(
+       systemOutput.println(
             "Invalid PIN format. PIN must contain exactly 4 digits."
         );
 
@@ -509,7 +758,7 @@ bool authenticatePIN(const char* enteredPIN) {
 
         failedPinAttempts = 0;
 
-        Serial.println("PIN accepted.");
+       systemOutput.println("PIN accepted.");
 
         return true;
     }
@@ -517,7 +766,7 @@ bool authenticatePIN(const char* enteredPIN) {
     failedPinAttempts++;
     totalFailedPinAttempts++;
 
-    Serial.println("Incorrect PIN!");
+   systemOutput.println("Incorrect PIN!");
 
     if (failedPinAttempts >= MAX_PIN_ATTEMPTS) {
 
@@ -527,13 +776,13 @@ bool authenticatePIN(const char* enteredPIN) {
 
         failedPinAttempts = 0;
 
-        Serial.println("Too many incorrect PIN attempts!");
-        Serial.println("System locked for 30 seconds.");
+       systemOutput.println("Too many incorrect PIN attempts!");
+       systemOutput.println("System locked for 30 seconds.");
 
     } else {
 
-        Serial.print("Attempts remaining: ");
-        Serial.println(MAX_PIN_ATTEMPTS - failedPinAttempts);
+       systemOutput.print("Attempts remaining: ");
+       systemOutput.println(MAX_PIN_ATTEMPTS - failedPinAttempts);
     }
 
     return false;
@@ -570,7 +819,7 @@ bool isLockoutActive() {
         systemLocked = false;
         failedPinAttempts = 0;
 
-        Serial.println(
+       systemOutput.println(
             "PIN lockout expired. Commands enabled again."
         );
 
@@ -586,14 +835,14 @@ void resetStatistics() {
     totalAlarmActivations = 0;
     totalFailedPinAttempts = 0;
 
-    Serial.println();
-    Serial.println("System statistics successfully reset!");
+   systemOutput.println();
+   systemOutput.println("System statistics successfully reset!");
 
-    Serial.println("Total intrusion events: 0");
-    Serial.println("Total alarm activations: 0");
-    Serial.println("Total failed PIN attempts: 0");
+   systemOutput.println("Total intrusion events: 0");
+   systemOutput.println("Total alarm activations: 0");
+   systemOutput.println("Total failed PIN attempts: 0");
 
-    Serial.println();
+   systemOutput.println();
 }
 
 // FINITE STATE MACHINE
@@ -601,9 +850,9 @@ bool transitionTo(SystemState newState) {
 
     if (newState == currentState) {
 
-        Serial.print("System already ");
+       systemOutput.print("System already ");
         printStateName(currentState);
-        Serial.println("!");
+       systemOutput.println("!");
 
         return false;
     }
@@ -643,7 +892,7 @@ bool transitionTo(SystemState newState) {
 
     if (!transitionAllowed) {
 
-        Serial.println("Error: invalid state transition!");
+       systemOutput.println("Error: invalid state transition!");
 
         return false;
     }
@@ -658,8 +907,8 @@ bool transitionTo(SystemState newState) {
 
         totalAlarmActivations++;
 
-        Serial.println("Alarm activated!");
-        Serial.println(
+       systemOutput.println("Alarm activated!");
+       systemOutput.println(
             "Alarm will reset automatically after 10 seconds."
         );
     }
@@ -688,12 +937,12 @@ void processAlarmTimer() {
 
         if (!alarmWaitingForSensorClear) {
 
-            Serial.println();
-            Serial.println("Alarm duration expired!");
-            Serial.println(
+           systemOutput.println();
+           systemOutput.println("Alarm duration expired!");
+           systemOutput.println(
                 "Intrusion sensor is still ACTIVE!"
             );
-            Serial.println(
+           systemOutput.println(
                 "Alarm remains active until the sensor is cleared."
             );
 
@@ -703,10 +952,10 @@ void processAlarmTimer() {
         return;
     }
 
-    Serial.println();
-    Serial.println("Alarm duration expired!");
-    Serial.println("Intrusion sensor is INACTIVE.");
-    Serial.println("Automatically returning to ARMED state.");
+   systemOutput.println();
+   systemOutput.println("Alarm duration expired!");
+   systemOutput.println("Intrusion sensor is INACTIVE.");
+   systemOutput.println("Automatically returning to ARMED state.");
 
     transitionTo(ARMED);
 }
@@ -746,8 +995,8 @@ void processIntrusionSensor() {
 
                 if (currentState == ARMED) {
 
-                    Serial.println();
-                    Serial.println(
+                   systemOutput.println();
+                   systemOutput.println(
                         "Physical intrusion detected on GPIO4!"
                     );
 
@@ -765,7 +1014,7 @@ bool enqueueEvent(SystemState state) {
 
     if (queueCount >= EVENT_QUEUE_SIZE) {
 
-        Serial.println("Error: event queue is full!");
+       systemOutput.println("Error: event queue is full!");
 
         return false;
     }
@@ -804,13 +1053,13 @@ void processPendingEvents() {
 
         addToHistory(event);
 
-        Serial.print("[");
+       systemOutput.print("[");
         printTimestamp(event.timestamp);
-        Serial.print("] STATE CHANGED: ");
+       systemOutput.print("] STATE CHANGED: ");
 
         printStateName(event.state);
 
-        Serial.println();
+       systemOutput.println();
     }
 }
 
@@ -828,12 +1077,12 @@ void addToHistory(const SystemEvent& event) {
 
 void printEventHistory() {
 
-    Serial.println();
-    Serial.println("========== EVENT HISTORY ==========");
+   systemOutput.println();
+   systemOutput.println("========== EVENT HISTORY ==========");
 
     if (historyCount == 0) {
 
-        Serial.println("No events recorded.");
+       systemOutput.println("No events recorded.");
 
     } else {
 
@@ -845,18 +1094,18 @@ void printEventHistory() {
             uint8_t index =
                 (oldestIndex + i) % HISTORY_SIZE;
 
-            Serial.print("[");
+           systemOutput.print("[");
             printTimestamp(eventHistory[index].timestamp);
-            Serial.print("] STATE CHANGED: ");
+           systemOutput.print("] STATE CHANGED: ");
 
             printStateName(eventHistory[index].state);
 
-            Serial.println();
+           systemOutput.println();
         }
     }
 
-    Serial.println("===================================");
-    Serial.println();
+   systemOutput.println("===================================");
+   systemOutput.println();
 }
 // STATE NAME
 void printStateName(SystemState state) {
@@ -864,19 +1113,19 @@ void printStateName(SystemState state) {
     switch (state) {
 
         case DISARMED:
-            Serial.print("DISARMED");
+           systemOutput.print("DISARMED");
             break;
 
         case ARMED:
-            Serial.print("ARMED");
+           systemOutput.print("ARMED");
             break;
 
         case ALARM_TRIGGERED:
-            Serial.print("ALARM_TRIGGERED");
+           systemOutput.print("ALARM_TRIGGERED");
             break;
 
         default:
-            Serial.print("UNKNOWN");
+           systemOutput.print("UNKNOWN");
             break;
     }
 }
@@ -884,27 +1133,27 @@ void printStateName(SystemState state) {
 // SYSTEM STATUS
 void printStatus() {
 
-    Serial.println();
-    Serial.println("========== SYSTEM STATUS ==========");
+   systemOutput.println();
+   systemOutput.println("========== SYSTEM STATUS ==========");
 
-    Serial.print("System state: ");
+   systemOutput.print("System state: ");
     printStateName(currentState);
-    Serial.println();
+   systemOutput.println();
 
-    Serial.print("GPIO2 output: ");
+   systemOutput.print("GPIO2 output: ");
 
     if (digitalRead(STATUS_PIN) == HIGH) {
-        Serial.println("HIGH");
+       systemOutput.println("HIGH");
     } else {
-        Serial.println("LOW");
+       systemOutput.println("LOW");
     }
 
-    Serial.print("GPIO4 sensor: ");
+   systemOutput.print("GPIO4 sensor: ");
 
     if (digitalRead(SENSOR_PIN) == HIGH) {
-        Serial.println("INACTIVE (HIGH)");
+       systemOutput.println("INACTIVE (HIGH)");
     } else {
-        Serial.println("ACTIVE (LOW)");
+       systemOutput.println("ACTIVE (LOW)");
     }
 
     if (currentState == ALARM_TRIGGERED) {
@@ -918,37 +1167,37 @@ void printStatus() {
                 (ALARM_DURATION - elapsed + 999) / 1000;
         }
 
-        Serial.print("Alarm time remaining: ");
-        Serial.print(remaining);
-        Serial.println(" seconds");
+       systemOutput.print("Alarm time remaining: ");
+       systemOutput.print(remaining);
+       systemOutput.println(" seconds");
 
         if (alarmWaitingForSensorClear ||
             stableSensorState == LOW) {
 
-            Serial.println(
+           systemOutput.println(
                 "Alarm reset: WAITING FOR SENSOR CLEAR"
             );
         }
     }
 
-    Serial.println();
-    Serial.println("========== SYSTEM STATISTICS ==========");
+   systemOutput.println();
+   systemOutput.println("========== SYSTEM STATISTICS ==========");
 
-    Serial.print("Total intrusion events: ");
-    Serial.println((unsigned long)totalIntrusionEvents);
+   systemOutput.print("Total intrusion events: ");
+   systemOutput.println((unsigned long)totalIntrusionEvents);
 
-    Serial.print("Total alarm activations: ");
-    Serial.println((unsigned long)totalAlarmActivations);
+   systemOutput.print("Total alarm activations: ");
+   systemOutput.println((unsigned long)totalAlarmActivations);
 
-    Serial.print("Total failed PIN attempts: ");
-    Serial.println((unsigned long)totalFailedPinAttempts);
+   systemOutput.print("Total failed PIN attempts: ");
+   systemOutput.println((unsigned long)totalFailedPinAttempts);
 
-    Serial.println("=======================================");
+   systemOutput.println("=======================================");
 
-    Serial.println();
+   systemOutput.println();
 
-    Serial.print("Consecutive failed PIN attempts: ");
-    Serial.println(failedPinAttempts);
+   systemOutput.print("Consecutive failed PIN attempts: ");
+   systemOutput.println(failedPinAttempts);
 
     if (systemLocked) {
 
@@ -956,43 +1205,43 @@ void printStatus() {
 
         if (elapsed >= LOCKOUT_DURATION) {
 
-            Serial.println("PIN lockout: INACTIVE");
+           systemOutput.println("PIN lockout: INACTIVE");
 
         } else {
 
             unsigned long remaining =
                 (LOCKOUT_DURATION - elapsed + 999) / 1000;
 
-            Serial.print("PIN lockout: ACTIVE (");
-            Serial.print(remaining);
-            Serial.println(" seconds remaining)");
+           systemOutput.print("PIN lockout: ACTIVE (");
+           systemOutput.print(remaining);
+           systemOutput.println(" seconds remaining)");
         }
 
     } else {
 
-        Serial.println("PIN lockout: INACTIVE");
+       systemOutput.println("PIN lockout: INACTIVE");
     }
 
-    Serial.println("===================================");
-    Serial.println();
+   systemOutput.println("===================================");
+   systemOutput.println();
 }
 
 // HELP
 void printHelp() {
 
-    Serial.println();
-    Serial.println("========== AVAILABLE COMMANDS ==========");
+   systemOutput.println();
+   systemOutput.println("========== AVAILABLE COMMANDS ==========");
 
-    Serial.println("ARM <PIN>         - Activate the security system");
-    Serial.println("DISARM <PIN>      - Deactivate the security system");
-    Serial.println("TRIGGER           - Simulate an intrusion event");
-    Serial.println("STATUS            - Display current system status");
-    Serial.println("LOG               - Display event history");
-    Serial.println("RESET STATS <PIN> - Reset system statistics");
-    Serial.println("HELP              - Display available commands");
+   systemOutput.println("ARM <PIN>         - Activate the security system");
+   systemOutput.println("DISARM <PIN>      - Deactivate the security system");
+   systemOutput.println("TRIGGER           - Simulate an intrusion event");
+   systemOutput.println("STATUS            - Display current system status");
+   systemOutput.println("LOG               - Display event history");
+   systemOutput.println("RESET STATS <PIN> - Reset system statistics");
+   systemOutput.println("HELP              - Display available commands");
 
-    Serial.println("========================================");
-    Serial.println();
+   systemOutput.println("========================================");
+   systemOutput.println();
 }
 
 // UPTIME
@@ -1004,20 +1253,20 @@ void printUptime() {
     unsigned long minutes = (uptimeSeconds % 3600) / 60;
     unsigned long seconds = uptimeSeconds % 60;
 
-    Serial.print("Uptime: ");
+   systemOutput.print("Uptime: ");
 
-    if (hours < 10) Serial.print("0");
-    Serial.print(hours);
+    if (hours < 10)systemOutput.print("0");
+   systemOutput.print(hours);
 
-    Serial.print(":");
+   systemOutput.print(":");
 
-    if (minutes < 10) Serial.print("0");
-    Serial.print(minutes);
+    if (minutes < 10)systemOutput.print("0");
+   systemOutput.print(minutes);
 
-    Serial.print(":");
+   systemOutput.print(":");
 
-    if (seconds < 10) Serial.print("0");
-    Serial.println(seconds);
+    if (seconds < 10)systemOutput.print("0");
+   systemOutput.println(seconds);
 }
 
 // TIMESTAMP
@@ -1027,16 +1276,16 @@ void printTimestamp(unsigned long timestamp) {
     unsigned long minutes = (timestamp % 3600) / 60;
     unsigned long seconds = timestamp % 60;
 
-    if (hours < 10) Serial.print("0");
-    Serial.print(hours);
+    if (hours < 10)systemOutput.print("0");
+   systemOutput.print(hours);
 
-    Serial.print(":");
+   systemOutput.print(":");
 
-    if (minutes < 10) Serial.print("0");
-    Serial.print(minutes);
+    if (minutes < 10)systemOutput.print("0");
+   systemOutput.print(minutes);
 
-    Serial.print(":");
+   systemOutput.print(":");
 
-    if (seconds < 10) Serial.print("0");
-    Serial.print(seconds);
+    if (seconds < 10)systemOutput.print("0");
+   systemOutput.print(seconds);
 }
