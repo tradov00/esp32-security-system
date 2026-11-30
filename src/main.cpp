@@ -4,6 +4,7 @@
 #include <string.h>
 #include "esp_task_wdt.h"
 #include <NimBLEDevice.h>
+#include <Preferences.h>
 
 // CONFIGURATION
 #define STATUS_PIN 2
@@ -35,6 +36,10 @@ uint32_t totalIntrusionEvents = 0;
 uint32_t totalAlarmActivations = 0;
 uint32_t totalFailedPinAttempts = 0;
 
+// NON-VOLATILE STORAGE
+Preferences preferences;
+bool nvsReady = false;
+
 // ALARM TIMER
 unsigned long alarmStartTime = 0;
 bool alarmWaitingForSensorClear = false;
@@ -48,6 +53,18 @@ unsigned long lastDebounceTime = 0;
 struct SystemEvent {
     SystemState state;
     unsigned long timestamp;
+    bool previousSession;
+};
+
+struct StoredSystemEvent {
+    uint8_t state;
+    uint32_t timestamp;
+};
+
+struct PersistentEventHistory {
+    uint8_t historyIndex;
+    uint8_t historyCount;
+    StoredSystemEvent events[HISTORY_SIZE];
 };
 
 SystemEvent eventQueue[EVENT_QUEUE_SIZE];
@@ -163,6 +180,166 @@ void setupBLE();
 void processBLECommand();
 void flushBLEResponse();
 
+void setupNVS();
+void loadStatistics();
+bool saveStatistics();
+
+void loadEventHistory();
+bool saveEventHistory();
+
+// NVS INITIALIZATION
+void setupNVS() {
+
+    if (!preferences.begin("security", false)) {
+
+        systemOutput.println("NVS initialization failed!");
+        nvsReady = false;
+
+        return;
+    }
+
+    nvsReady = true;
+
+    loadStatistics();
+    loadEventHistory();
+
+    systemOutput.println("NVS initialized!");
+    systemOutput.println("Statistics restored from flash memory.");
+    systemOutput.println("Event history restored from flash memory.");
+}
+
+// LOAD STATISTICS
+void loadStatistics() {
+
+    totalIntrusionEvents =
+        preferences.getUInt("intrusions", 0);
+
+    totalAlarmActivations =
+        preferences.getUInt("alarms", 0);
+
+    totalFailedPinAttempts =
+        preferences.getUInt("failedPins", 0);
+}
+
+// SAVE STATISTICS
+bool saveStatistics() {
+
+    if (!nvsReady) {
+        return false;
+    }
+
+    size_t result1 =
+        preferences.putUInt("intrusions", totalIntrusionEvents);
+
+    size_t result2 =
+        preferences.putUInt("alarms", totalAlarmActivations);
+
+    size_t result3 =
+        preferences.putUInt("failedPins", totalFailedPinAttempts);
+
+    return result1 > 0 && result2 > 0 && result3 > 0;
+}
+
+// LOAD EVENT HISTORY FROM NVS
+void loadEventHistory() {
+
+    if (!nvsReady) {
+        return;
+    }
+
+    size_t storedSize =
+        preferences.getBytesLength("history");
+
+    if (storedSize != sizeof(PersistentEventHistory)) {
+
+        historyIndex = 0;
+        historyCount = 0;
+
+        return;
+    }
+
+    PersistentEventHistory storedHistory = {};
+
+    size_t bytesRead = preferences.getBytes(
+        "history",
+        &storedHistory,
+        sizeof(storedHistory)
+    );
+
+    if (bytesRead != sizeof(PersistentEventHistory)) {
+
+        historyIndex = 0;
+        historyCount = 0;
+
+        return;
+    }
+
+    if (storedHistory.historyIndex >= HISTORY_SIZE ||
+        storedHistory.historyCount > HISTORY_SIZE) {
+
+        historyIndex = 0;
+        historyCount = 0;
+
+        return;
+    }
+
+    for (uint8_t i = 0; i < HISTORY_SIZE; i++) {
+
+        if (storedHistory.events[i].state > ALARM_TRIGGERED) {
+
+            historyIndex = 0;
+            historyCount = 0;
+
+            return;
+        }
+    }
+
+    historyIndex = storedHistory.historyIndex;
+    historyCount = storedHistory.historyCount;
+
+    for (uint8_t i = 0; i < HISTORY_SIZE; i++) {
+
+        eventHistory[i].state =
+            (SystemState)storedHistory.events[i].state;
+
+        eventHistory[i].timestamp =
+            storedHistory.events[i].timestamp;
+
+        eventHistory[i].previousSession = true;
+    }
+}
+
+
+// SAVE EVENT HISTORY TO NVS
+bool saveEventHistory() {
+
+    if (!nvsReady) {
+        return false;
+    }
+
+    PersistentEventHistory storedHistory = {};
+
+    storedHistory.historyIndex = historyIndex;
+    storedHistory.historyCount = historyCount;
+
+    for (uint8_t i = 0; i < HISTORY_SIZE; i++) {
+
+        storedHistory.events[i].state =
+            (uint8_t)eventHistory[i].state;
+
+        storedHistory.events[i].timestamp =
+            (uint32_t)eventHistory[i].timestamp;
+    }
+
+    size_t bytesWritten = preferences.putBytes(
+        "history",
+        &storedHistory,
+        sizeof(storedHistory)
+    );
+
+    return bytesWritten == sizeof(storedHistory);
+}
+
 // WATCHDOG SETUP
 void setupWatchdog() {
 
@@ -225,6 +402,8 @@ void setupWatchdog() {
 void setup() {
 
     Serial.begin(115200);
+
+    setupNVS();
 
     setupWatchdog();
 
@@ -430,6 +609,7 @@ void processCommand(char* commandLine) {
        systemOutput.println("Simulated intrusion detected!");
 
         totalIntrusionEvents++;
+        saveStatistics();
 
         transitionTo(ALARM_TRIGGERED);
 
@@ -512,6 +692,7 @@ void processCommand(char* commandLine) {
                systemOutput.println("Physical intrusion detected on GPIO4!");
 
                 totalIntrusionEvents++;
+                saveStatistics();
 
                 transitionTo(ALARM_TRIGGERED);
             }
@@ -765,6 +946,7 @@ bool authenticatePIN(const char* enteredPIN) {
 
     failedPinAttempts++;
     totalFailedPinAttempts++;
+    saveStatistics();
 
    systemOutput.println("Incorrect PIN!");
 
@@ -835,14 +1017,16 @@ void resetStatistics() {
     totalAlarmActivations = 0;
     totalFailedPinAttempts = 0;
 
-   systemOutput.println();
-   systemOutput.println("System statistics successfully reset!");
+    saveStatistics();
 
-   systemOutput.println("Total intrusion events: 0");
-   systemOutput.println("Total alarm activations: 0");
-   systemOutput.println("Total failed PIN attempts: 0");
+    systemOutput.println();
+    systemOutput.println("System statistics successfully reset!");
 
-   systemOutput.println();
+    systemOutput.println("Total intrusion events: 0");
+    systemOutput.println("Total alarm activations: 0");
+    systemOutput.println("Total failed PIN attempts: 0");
+
+    systemOutput.println();
 }
 
 // FINITE STATE MACHINE
@@ -906,6 +1090,7 @@ bool transitionTo(SystemState newState) {
         alarmWaitingForSensorClear = false;
 
         totalAlarmActivations++;
+        saveStatistics();
 
        systemOutput.println("Alarm activated!");
        systemOutput.println(
@@ -1001,6 +1186,7 @@ void processIntrusionSensor() {
                     );
 
                     totalIntrusionEvents++;
+                    saveStatistics();
 
                     transitionTo(ALARM_TRIGGERED);
                 }
@@ -1068,21 +1254,25 @@ void addToHistory(const SystemEvent& event) {
 
     eventHistory[historyIndex] = event;
 
+    eventHistory[historyIndex].previousSession = false;
+
     historyIndex = (historyIndex + 1) % HISTORY_SIZE;
 
     if (historyCount < HISTORY_SIZE) {
         historyCount++;
     }
+
+    saveEventHistory();
 }
 
 void printEventHistory() {
 
-   systemOutput.println();
-   systemOutput.println("========== EVENT HISTORY ==========");
+    systemOutput.println();
+    systemOutput.println("========== EVENT HISTORY ==========");
 
     if (historyCount == 0) {
 
-       systemOutput.println("No events recorded.");
+        systemOutput.println("No events recorded.");
 
     } else {
 
@@ -1094,19 +1284,28 @@ void printEventHistory() {
             uint8_t index =
                 (oldestIndex + i) % HISTORY_SIZE;
 
-           systemOutput.print("[");
+            systemOutput.print("[");
+
+            if (eventHistory[index].previousSession) {
+                systemOutput.print("SAVED SESSION, ");
+            } else {
+                systemOutput.print("CURRENT SESSION, ");
+            }
+
             printTimestamp(eventHistory[index].timestamp);
-           systemOutput.print("] STATE CHANGED: ");
+
+            systemOutput.print("] STATE CHANGED: ");
 
             printStateName(eventHistory[index].state);
 
-           systemOutput.println();
+            systemOutput.println();
         }
     }
 
-   systemOutput.println("===================================");
-   systemOutput.println();
+    systemOutput.println("===================================");
+    systemOutput.println();
 }
+
 // STATE NAME
 void printStateName(SystemState state) {
 
