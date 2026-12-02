@@ -5,6 +5,8 @@
 #include "esp_task_wdt.h"
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 
 // CONFIGURATION
 #define STATUS_PIN 2
@@ -48,6 +50,9 @@ bool alarmWaitingForSensorClear = false;
 bool lastSensorReading = HIGH;
 bool stableSensorState = HIGH;
 unsigned long lastDebounceTime = 0;
+
+// FREERTOS SENSOR QUEUE
+QueueHandle_t sensorQueue = nullptr;
 
 // EVENT SYSTEM
 struct SystemEvent {
@@ -160,7 +165,9 @@ bool transitionTo(SystemState newState);
 void updateGPIO();
 
 void processAlarmTimer();
-void processIntrusionSensor();
+void processIntrusionSensor(bool reading);
+
+void sensorTask(void* parameter);
 
 bool enqueueEvent(SystemState state);
 bool dequeueEvent(SystemEvent& event);
@@ -412,9 +419,41 @@ void setup() {
     pinMode(STATUS_PIN, OUTPUT);
     pinMode(SENSOR_PIN, INPUT_PULLUP);
 
+    // Initialize sensor state before starting the FreeRTOS task.
     lastSensorReading = digitalRead(SENSOR_PIN);
     stableSensorState = lastSensorReading;
     lastDebounceTime = millis();
+
+    // Create a queue that stores the latest sensor reading.
+    sensorQueue = xQueueCreate(1, sizeof(bool));
+
+    if (sensorQueue == nullptr) {
+
+        systemOutput.println("Sensor queue creation FAILED!");
+
+    } else {
+
+        // Seed the queue with the initial sensor reading.
+        xQueueOverwrite(sensorQueue, &lastSensorReading);
+
+        // Create FreeRTOS sensor task.
+        BaseType_t sensorTaskCreated = xTaskCreatePinnedToCore(
+            sensorTask,
+            "SensorTask",
+            4096,
+            nullptr,
+            2,
+            nullptr,
+            1
+        );
+
+        if (sensorTaskCreated == pdPASS) {
+            systemOutput.println("Sensor queue: READY");
+            systemOutput.println("FreeRTOS SensorTask: STARTED");
+        } else {
+            systemOutput.println("FreeRTOS SensorTask: FAILED");
+        }
+    }
 
     currentState = DISARMED;
 
@@ -446,7 +485,14 @@ void loop() {
 
     processBLECommand();
 
-    processIntrusionSensor();
+    // Process the latest sensor reading from the FreeRTOS queue.
+    bool sensorReading;
+
+    if (sensorQueue != nullptr &&
+        xQueueReceive(sensorQueue, &sensorReading, 0) == pdPASS) {
+
+        processIntrusionSensor(sensorReading);
+    }
 
     processAlarmTimer();
 
@@ -1159,9 +1205,7 @@ void updateGPIO() {
 }
 
 // INTRUSION SENSOR
-void processIntrusionSensor() {
-
-    bool reading = digitalRead(SENSOR_PIN);
+void processIntrusionSensor(bool reading) {
 
     if (reading != lastSensorReading) {
 
@@ -1192,6 +1236,21 @@ void processIntrusionSensor() {
                 }
             }
         }
+    }
+}
+
+// FREERTOS SENSOR TASK
+void sensorTask(void* parameter) {
+
+    while (true) {
+
+        bool reading = digitalRead(SENSOR_PIN);
+
+        if (sensorQueue != nullptr) {
+            xQueueOverwrite(sensorQueue, &reading);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
