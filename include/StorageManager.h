@@ -6,6 +6,7 @@
 #include <Preferences.h>
 
 constexpr uint8_t STORAGE_HISTORY_SIZE = 10;
+constexpr uint8_t STORAGE_PIN_LENGTH = 4;
 
 struct StorageStatistics {
     uint32_t totalIntrusionEvents;
@@ -36,6 +37,10 @@ public:
         uint8_t historyIndex,
         uint8_t historyCount
     );
+
+    // PIN persistence.
+    bool loadPIN(char* pin, uint8_t bufferSize);
+    bool savePIN(const char* pin);
 
     bool isReady() const;
 

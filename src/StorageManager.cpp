@@ -1,6 +1,8 @@
 
 #include "StorageManager.h"
 
+#include <string.h>
+
 namespace {
 
 constexpr char NVS_NAMESPACE[] = "security";
@@ -9,6 +11,7 @@ constexpr char KEY_INTRUSIONS[] = "intrusions";
 constexpr char KEY_ALARMS[] = "alarms";
 constexpr char KEY_FAILED_PINS[] = "failedPins";
 constexpr char KEY_HISTORY[] = "history";
+constexpr char KEY_SYSTEM_PIN[] = "systemPIN";
 
 struct PersistentEventHistory {
     uint8_t historyIndex;
@@ -16,9 +19,26 @@ struct PersistentEventHistory {
     StorageEvent events[STORAGE_HISTORY_SIZE];
 };
 
+bool isValidStoredPIN(const char* pin) {
+    if (pin == nullptr || strlen(pin) != STORAGE_PIN_LENGTH) {
+        return false;
+    }
+
+    for (uint8_t i = 0; i < STORAGE_PIN_LENGTH; i++) {
+        if (pin[i] < '0' || pin[i] > '9') {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
-// Initialize NVS and restore previously saved data.
+// ============================================================
+// INITIALIZATION AND RESTORATION
+// ============================================================
+
 bool StorageManager::begin(
     StorageStatistics& statistics,
     StorageEvent* events,
@@ -110,7 +130,10 @@ bool StorageManager::begin(
     return true;
 }
 
-// Save system statistics to NVS.
+// ============================================================
+// STATISTICS STORAGE
+// ============================================================
+
 bool StorageManager::saveStatistics(
     const StorageStatistics& statistics
 ) {
@@ -138,7 +161,10 @@ bool StorageManager::saveStatistics(
            failedPinsSaved > 0;
 }
 
-// Save event history to NVS.
+// ============================================================
+// EVENT HISTORY STORAGE
+// ============================================================
+
 bool StorageManager::saveEventHistory(
     const StorageEvent* events,
     uint8_t eventCapacity,
@@ -171,7 +197,59 @@ bool StorageManager::saveEventHistory(
     return bytesSaved == sizeof(storedHistory);
 }
 
-// Check whether NVS is initialized.
+// ============================================================
+// PIN STORAGE
+// ============================================================
+
+bool StorageManager::loadPIN(
+    char* pin,
+    uint8_t bufferSize
+) {
+    if (!ready ||
+        pin == nullptr ||
+        bufferSize < STORAGE_PIN_LENGTH + 1) {
+        return false;
+    }
+
+    // Read the saved PIN from NVS.
+    String storedPIN = preferences.getString(KEY_SYSTEM_PIN, "");
+
+    if (storedPIN.length() == 0) {
+        return false;
+    }
+
+    if (!isValidStoredPIN(storedPIN.c_str())) {
+        Serial.println("Stored PIN is invalid. Default PIN will be used.");
+        pin[0] = '\0';
+        return false;
+    }
+
+    storedPIN.toCharArray(pin, bufferSize);
+
+    Serial.println("PIN restored from flash memory.");
+
+    return true;
+}
+
+bool StorageManager::savePIN(const char* pin) {
+    if (!ready || !isValidStoredPIN(pin)) {
+        return false;
+    }
+
+    size_t bytesSaved = preferences.putString(
+        KEY_SYSTEM_PIN,
+        pin
+    );
+
+    // putString returns the number of characters written,
+    // excluding the terminating null character.
+    return bytesSaved == STORAGE_PIN_LENGTH;
+}
+
+// ============================================================
+// STATUS
+// ============================================================
+
 bool StorageManager::isReady() const {
     return ready;
 }

@@ -1,4 +1,3 @@
-
 #include "BLEManager.h"
 
 #include <cstring>
@@ -34,6 +33,7 @@ public:
 
         portENTER_CRITICAL(&manager->bleMux);
         manager->connected = true;
+        manager->notificationsEnabled = false;
         portEXIT_CRITICAL(&manager->bleMux);
 
         Serial.println("BLE client connected!");
@@ -49,20 +49,21 @@ public:
 
         portENTER_CRITICAL(&manager->bleMux);
         manager->connected = false;
+        manager->notificationsEnabled = false;
         portEXIT_CRITICAL(&manager->bleMux);
 
         Serial.print("BLE client disconnected. Reason: ");
         Serial.println(reason);
 
-        // Restart advertising so another client can connect.
         NimBLEDevice::startAdvertising();
+        Serial.println("BLE advertising restarted.");
     }
 
 private:
     BLEManager* manager;
 };
 
-// Handles commands received through the BLE characteristic.
+// Handles incoming BLE commands.
 class BLECommandCallbacks : public NimBLECharacteristicCallbacks {
 public:
     explicit BLECommandCallbacks(BLEManager* manager)
@@ -74,11 +75,42 @@ public:
     ) override {
         (void)connInfo;
 
-        std::string value = characteristic->getValue();
+        const std::string value = characteristic->getValue();
 
         if (!value.empty()) {
             manager->processReceivedCommand(value);
         }
+    }
+
+private:
+    BLEManager* manager;
+};
+
+// Detects when the phone subscribes to response notifications.
+class BLEResponseCallbacks : public NimBLECharacteristicCallbacks {
+public:
+    explicit BLEResponseCallbacks(BLEManager* manager)
+        : manager(manager) {}
+
+    void onSubscribe(
+        NimBLECharacteristic* characteristic,
+        NimBLEConnInfo& connInfo,
+        uint16_t subValue
+    ) override {
+        (void)characteristic;
+        (void)connInfo;
+
+        const bool enabled = (subValue & 0x0001) != 0;
+
+        portENTER_CRITICAL(&manager->bleMux);
+        manager->notificationsEnabled = enabled;
+        portEXIT_CRITICAL(&manager->bleMux);
+
+        Serial.println(
+            enabled
+                ? "BLE notifications: ENABLED"
+                : "BLE notifications: DISABLED"
+        );
     }
 
 private:
@@ -145,8 +177,17 @@ bool BLEManager::begin() {
         "ESP32 Security System Ready"
     );
 
-    // NimBLE-Arduino 2.x starts services when the server starts.
-    // service->start() is no longer necessary.
+    responseCharacteristic->setCallbacks(
+        new BLEResponseCallbacks(this)
+    );
+
+    // Start the GATT server and its services.
+    if (!server->start()) {
+        Serial.println("BLE GATT server start failed!");
+        return false;
+    }
+
+    Serial.println("BLE GATT server started!");
 
     // Configure advertising.
     NimBLEAdvertising* advertising =
@@ -188,8 +229,6 @@ void BLEManager::processReceivedCommand(
     }
 
     portEXIT_CRITICAL(&bleMux);
-
-    Serial.println("BLE command received!");
 }
 
 // Read a pending BLE command.
@@ -222,6 +261,11 @@ bool BLEManager::readCommand(
 
     portEXIT_CRITICAL(&bleMux);
 
+    if (commandAvailable) {
+        Serial.print("BLE command received: ");
+        Serial.println(buffer);
+    }
+
     return commandAvailable;
 }
 
@@ -246,42 +290,49 @@ size_t BLEManager::write(uint8_t character) {
 
 // Send buffered response data through BLE notifications.
 void BLEManager::flushResponse() {
-    if (responseCharacteristic == nullptr || !isConnected()) {
+    if (responseCharacteristic == nullptr) {
         return;
     }
 
     while (true) {
-        char chunk[MAX_NOTIFICATION_SIZE];
+        char chunk[20];
         uint16_t chunkLength = 0;
 
-        // Get the next part of the response.
+        // Only send when a client is connected and subscribed.
         portENTER_CRITICAL(&bleMux);
 
-        if (responseLength == 0) {
+        const bool canNotify =
+            connected && notificationsEnabled;
+
+        if (!canNotify || responseLength == 0) {
             portEXIT_CRITICAL(&bleMux);
             break;
         }
 
-        uint16_t negotiatedMTU = 23;
-
-        if (server != nullptr) {
-            negotiatedMTU = server->getPeerMTU(0);
-        }
-
-        uint16_t maxPayload =
-            negotiatedMTU > 3 ? negotiatedMTU - 3 : 20;
-
-        if (maxPayload > MAX_NOTIFICATION_SIZE) {
-            maxPayload = MAX_NOTIFICATION_SIZE;
-        }
-
+        // Use 20 bytes to remain compatible with the default BLE MTU.
         chunkLength = responseLength;
 
-        if (chunkLength > maxPayload) {
-            chunkLength = maxPayload;
+        if (chunkLength > sizeof(chunk)) {
+            chunkLength = sizeof(chunk);
         }
 
         memcpy(chunk, responseBuffer, chunkLength);
+
+        portEXIT_CRITICAL(&bleMux);
+
+        // Attempt to send the notification.
+        responseCharacteristic->setValue(
+            reinterpret_cast<uint8_t*>(chunk),
+            chunkLength
+        );
+
+        if (!responseCharacteristic->notify()) {
+            Serial.println("BLE notification failed.");
+            break;
+        }
+
+        // Remove the sent bytes only after a successful notification.
+        portENTER_CRITICAL(&bleMux);
 
         memmove(
             responseBuffer,
@@ -294,19 +345,7 @@ void BLEManager::flushResponse() {
 
         portEXIT_CRITICAL(&bleMux);
 
-        // Send notification.
-        responseCharacteristic->setValue(
-            reinterpret_cast<uint8_t*>(chunk),
-            chunkLength
-        );
-
-        responseCharacteristic->notify();
-
-        vTaskDelay(pdMS_TO_TICKS(10));
-
-        if (!isConnected()) {
-            break;
-        }
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 }
 

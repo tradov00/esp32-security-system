@@ -29,8 +29,9 @@ private:
     // Allow BLE callback classes to access private members.
     friend class SecurityBLEServerCallbacks;
     friend class BLECommandCallbacks;
+    friend class BLEResponseCallbacks;
 
-    // Store a command received from a BLE client.
+    // Store a command received from the BLE client.
     void processReceivedCommand(const std::string& value);
 
     // BLE server and characteristics.
@@ -41,6 +42,9 @@ private:
 
     // BLE connection state.
     bool connected = false;
+
+    // Indicates whether the client subscribed to notifications.
+    bool notificationsEnabled = false;
 
     // Response buffer configuration.
     static constexpr uint16_t RESPONSE_BUFFER_SIZE = 1024;

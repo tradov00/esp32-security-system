@@ -5,22 +5,16 @@
 #include <Arduino.h>
 #include <stdint.h>
 
+#include "SecurityLogic.h"
 #include "SensorManager.h"
 #include "EventLogger.h"
 #include "BLEManager.h"
 #include "StorageManager.h"
 #include "SystemDiagnostics.h"
 
-enum SystemState {
-    DISARMED,
-    ARMED,
-    ALARM_TRIGGERED
-};
-
 class SecuritySystem {
 public:
     bool begin();
-
     void update();
 
     SystemState getState() const;
@@ -35,6 +29,7 @@ private:
     bool authenticatePIN(const char* enteredPIN);
     bool isValidPINFormat(const char* pin);
     bool isLockoutActive();
+    bool changePIN(const char* oldPIN, const char* newPIN);
     void resetStatistics();
 
     // State machine
@@ -55,31 +50,18 @@ private:
     void saveStatistics();
 
     // Managers
+    SecurityLogic securityLogic;
     SensorManager sensorManager;
     EventLogger eventLogger;
     BLEManager bleManager;
     StorageManager storageManager;
     SystemDiagnostics diagnostics;
 
-    // System state
-    SystemState currentState = DISARMED;
-
+    // Persistent statistics
     StorageStatistics statistics = {};
-
-    // PIN configuration
-    static constexpr char SYSTEM_PIN[] = "1234";
-    static constexpr uint8_t MAX_PIN_ATTEMPTS = 3;
-
-    uint8_t failedPinAttempts = 0;
-    bool systemLocked = false;
-
-    unsigned long lockoutStartTime = 0;
-
-    static constexpr uint32_t LOCKOUT_DURATION = 30000;
 
     // Alarm configuration
     static constexpr uint32_t ALARM_DURATION = 10000;
-
     unsigned long alarmStartTime = 0;
     bool alarmWaitingForSensorClear = false;
 
@@ -90,10 +72,11 @@ private:
     bool sensorActive = false;
 
     // Serial input buffer
-    static constexpr uint8_t INPUT_BUFFER_SIZE = 32;
-
+    static constexpr uint8_t INPUT_BUFFER_SIZE = 48;
     char serialInputBuffer[INPUT_BUFFER_SIZE] = {};
     uint8_t serialInputIndex = 0;
+
+    // Uptime
     unsigned long lastUptimePrint = 0;
 };
 

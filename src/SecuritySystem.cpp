@@ -87,9 +87,6 @@ void printStateName(Print& output, SystemState state) {
 
 } // namespace
 
-// Definition of the static PIN array.
-constexpr char SecuritySystem::SYSTEM_PIN[];
-
 // ============================================================
 // INITIALIZATION
 // ============================================================
@@ -113,6 +110,26 @@ bool SecuritySystem::begin() {
         systemOutput.println("NVS initialized!");
         systemOutput.println("Statistics restored from flash memory.");
         systemOutput.println("Event history restored from flash memory.");
+
+        // Restore previously saved PIN.
+        char storedPIN[SecurityLogic::PIN_LENGTH + 1] = {};
+
+        if (storageManager.loadPIN(
+                storedPIN,
+                sizeof(storedPIN))) {
+
+            if (securityLogic.setPIN(storedPIN)) {
+                systemOutput.println("Saved PIN restored from flash memory.");
+            } else {
+                systemOutput.println(
+                    "Warning: saved PIN could not be applied."
+                );
+            }
+        } else {
+            systemOutput.println(
+                "No valid saved PIN found. Using default PIN."
+            );
+        }
     }
 
     // Initialize intrusion sensor and FreeRTOS task.
@@ -136,7 +153,6 @@ bool SecuritySystem::begin() {
         systemOutput.println("Warning: BLE initialization failed!");
     }
 
-    currentState = DISARMED;
     updateGPIO();
 
     lastUptimePrint = millis();
@@ -207,7 +223,9 @@ void SecuritySystem::update() {
         systemOutput.print(":");
 
         if (seconds < 10) systemOutput.print("0");
-        systemOutput.println(seconds);
+        systemOutput.print(seconds);
+
+        systemOutput.println();
     }
 
     // Send pending BLE responses.
@@ -293,6 +311,7 @@ void SecuritySystem::processCommand(char* commandLine) {
     char* argument = getNextToken(cursor);
     char* thirdArgument = getNextToken(cursor);
     char* fourthArgument = getNextToken(cursor);
+    char* fifthArgument = getNextToken(cursor);
 
     if (command == nullptr) {
         return;
@@ -345,6 +364,25 @@ void SecuritySystem::processCommand(char* commandLine) {
         return;
     }
 
+    // CHANGE PIN
+    if (strcmp(command, "CHANGE") == 0) {
+        if (argument == nullptr ||
+            strcmp(argument, "PIN") != 0 ||
+            thirdArgument == nullptr ||
+            fourthArgument == nullptr ||
+            fifthArgument != nullptr) {
+
+            systemOutput.println(
+                "Usage: CHANGE PIN <OLD_PIN> <NEW_PIN>"
+            );
+
+            return;
+        }
+
+        changePIN(thirdArgument, fourthArgument);
+        return;
+    }
+
     // TRIGGER
     if (strcmp(command, "TRIGGER") == 0) {
         if (argument != nullptr) {
@@ -352,14 +390,14 @@ void SecuritySystem::processCommand(char* commandLine) {
             return;
         }
 
-        if (currentState == DISARMED) {
+        if (securityLogic.getState() == DISARMED) {
             systemOutput.println(
                 "Cannot trigger alarm: system is DISARMED!"
             );
             return;
         }
 
-        if (currentState == ALARM_TRIGGERED) {
+        if (securityLogic.getState() == ALARM_TRIGGERED) {
             systemOutput.println("Alarm is already triggered!");
             return;
         }
@@ -379,17 +417,16 @@ void SecuritySystem::processCommand(char* commandLine) {
         if (argument == nullptr ||
             strcmp(argument, "STATS") != 0 ||
             thirdArgument == nullptr ||
-            fourthArgument != nullptr) {
+            fourthArgument != nullptr ||
+            fifthArgument != nullptr) {
 
             systemOutput.println("Usage: RESET STATS <PIN>");
             return;
         }
 
         if (isLockoutActive()) {
-            unsigned long elapsed = millis() - lockoutStartTime;
-
             unsigned long remaining =
-                (LOCKOUT_DURATION - elapsed + 999) / 1000;
+                securityLogic.getLockoutRemainingSeconds(millis());
 
             systemOutput.print("System locked. Try again in ");
             systemOutput.print(remaining);
@@ -413,7 +450,8 @@ void SecuritySystem::processCommand(char* commandLine) {
 
         if (argument == nullptr ||
             thirdArgument != nullptr ||
-            fourthArgument != nullptr) {
+            fourthArgument != nullptr ||
+            fifthArgument != nullptr) {
 
             systemOutput.println("Authentication required!");
             systemOutput.println(
@@ -424,10 +462,8 @@ void SecuritySystem::processCommand(char* commandLine) {
         }
 
         if (isLockoutActive()) {
-            unsigned long elapsed = millis() - lockoutStartTime;
-
             unsigned long remaining =
-                (LOCKOUT_DURATION - elapsed + 999) / 1000;
+                securityLogic.getLockoutRemainingSeconds(millis());
 
             systemOutput.print("System locked. Try again in ");
             systemOutput.print(remaining);
@@ -467,78 +503,122 @@ void SecuritySystem::processCommand(char* commandLine) {
 // ============================================================
 
 bool SecuritySystem::authenticatePIN(const char* enteredPIN) {
-    if (!isValidPINFormat(enteredPIN)) {
-        systemOutput.println(
-            "Invalid PIN format. PIN must contain exactly 4 digits."
-        );
+    PINResult result = securityLogic.authenticatePIN(
+        enteredPIN,
+        millis()
+    );
 
-        return false;
-    }
+    switch (result) {
+        case PINResult::ACCEPTED:
+            systemOutput.println("PIN accepted.");
+            return true;
 
-    if (strcmp(enteredPIN, SYSTEM_PIN) == 0) {
-        failedPinAttempts = 0;
+        case PINResult::INVALID_FORMAT:
+            systemOutput.println(
+                "Invalid PIN format. PIN must contain exactly 4 digits."
+            );
+            return false;
 
-        systemOutput.println("PIN accepted.");
+        case PINResult::LOCKED:
+            systemOutput.println(
+                "System is locked. Please wait."
+            );
+            return false;
 
-        return true;
-    }
+        case PINResult::INCORRECT:
+            statistics.totalFailedPinAttempts++;
+            saveStatistics();
 
-    failedPinAttempts++;
-    statistics.totalFailedPinAttempts++;
+            systemOutput.println("Incorrect PIN!");
 
-    saveStatistics();
+            if (securityLogic.isLockoutActive(millis())) {
+                systemOutput.println("Too many incorrect PIN attempts!");
+                systemOutput.println("System locked for 30 seconds.");
+            } else {
+                systemOutput.print("Attempts remaining: ");
+                systemOutput.println(
+                    SecurityLogic::MAX_PIN_ATTEMPTS -
+                    securityLogic.getFailedAttempts()
+                );
+            }
 
-    systemOutput.println("Incorrect PIN!");
-
-    if (failedPinAttempts >= MAX_PIN_ATTEMPTS) {
-        systemLocked = true;
-        lockoutStartTime = millis();
-
-        failedPinAttempts = 0;
-
-        systemOutput.println("Too many incorrect PIN attempts!");
-        systemOutput.println("System locked for 30 seconds.");
-    } else {
-        systemOutput.print("Attempts remaining: ");
-        systemOutput.println(MAX_PIN_ATTEMPTS - failedPinAttempts);
+            return false;
     }
 
     return false;
 }
 
-bool SecuritySystem::isValidPINFormat(const char* pin) {
-    if (pin == nullptr || strlen(pin) != 4) {
+// ============================================================
+// PIN CHANGE
+// ============================================================
+
+bool SecuritySystem::changePIN(
+    const char* oldPIN,
+    const char* newPIN
+) {
+    // Check lockout before processing the request.
+    if (isLockoutActive()) {
+        unsigned long remaining =
+            securityLogic.getLockoutRemainingSeconds(millis());
+
+        systemOutput.print("System locked. Try again in ");
+        systemOutput.print(remaining);
+        systemOutput.println(" seconds.");
+
         return false;
     }
 
-    for (uint8_t i = 0; i < 4; i++) {
-        if (!isdigit(static_cast<unsigned char>(pin[i]))) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool SecuritySystem::isLockoutActive() {
-    if (!systemLocked) {
-        return false;
-    }
-
-    unsigned long elapsed = millis() - lockoutStartTime;
-
-    if (elapsed >= LOCKOUT_DURATION) {
-        systemLocked = false;
-        failedPinAttempts = 0;
-
+    // Validate the new PIN before authenticating the old one.
+    if (!isValidPINFormat(newPIN)) {
         systemOutput.println(
-            "PIN lockout expired. Commands enabled again."
+            "Invalid new PIN. PIN must contain exactly 4 digits."
         );
 
         return false;
     }
 
+    // Authenticate the current PIN.
+    if (!authenticatePIN(oldPIN)) {
+        return false;
+    }
+
+    // Save the new PIN to NVS before changing the active PIN.
+    if (!storageManager.savePIN(newPIN)) {
+        systemOutput.println(
+            "Error: failed to save new PIN to flash memory."
+        );
+
+        systemOutput.println(
+            "The current PIN has not been changed."
+        );
+
+        return false;
+    }
+
+    // Apply the new PIN in memory.
+    if (!securityLogic.setPIN(newPIN)) {
+        systemOutput.println(
+            "Error: failed to apply the new PIN."
+        );
+
+        return false;
+    }
+
+    systemOutput.println();
+    systemOutput.println("PIN successfully changed!");
+    systemOutput.println("New PIN saved to flash memory.");
+    systemOutput.println("The new PIN will remain active after restart.");
+    systemOutput.println();
+
     return true;
+}
+
+bool SecuritySystem::isValidPINFormat(const char* pin) {
+    return securityLogic.isValidPINFormat(pin);
+}
+
+bool SecuritySystem::isLockoutActive() {
+    return securityLogic.isLockoutActive(millis());
 }
 
 // ============================================================
@@ -573,44 +653,20 @@ void SecuritySystem::resetStatistics() {
 // ============================================================
 
 bool SecuritySystem::transitionTo(SystemState newState) {
-    if (newState == currentState) {
+    SystemState previousState = securityLogic.getState();
+
+    if (newState == previousState) {
         systemOutput.print("System already ");
-        printStateName(systemOutput, currentState);
+        printStateName(systemOutput, previousState);
         systemOutput.println("!");
 
         return false;
     }
 
-    bool transitionAllowed = false;
-
-    switch (currentState) {
-        case DISARMED:
-            if (newState == ARMED) {
-                transitionAllowed = true;
-            }
-            break;
-
-        case ARMED:
-            if (newState == DISARMED ||
-                newState == ALARM_TRIGGERED) {
-                transitionAllowed = true;
-            }
-            break;
-
-        case ALARM_TRIGGERED:
-            if (newState == DISARMED ||
-                newState == ARMED) {
-                transitionAllowed = true;
-            }
-            break;
-    }
-
-    if (!transitionAllowed) {
+    if (!securityLogic.transitionTo(newState)) {
         systemOutput.println("Error: invalid state transition!");
         return false;
     }
-
-    currentState = newState;
 
     if (newState == ALARM_TRIGGERED) {
         alarmStartTime = millis();
@@ -628,7 +684,7 @@ bool SecuritySystem::transitionTo(SystemState newState) {
     updateGPIO();
 
     if (!eventLogger.enqueueEvent(
-            static_cast<uint8_t>(currentState),
+            static_cast<uint8_t>(newState),
             millis() / 1000)) {
 
         systemOutput.println("Error: event queue is full!");
@@ -638,7 +694,7 @@ bool SecuritySystem::transitionTo(SystemState newState) {
 }
 
 SystemState SecuritySystem::getState() const {
-    return currentState;
+    return securityLogic.getState();
 }
 
 // ============================================================
@@ -646,7 +702,7 @@ SystemState SecuritySystem::getState() const {
 // ============================================================
 
 void SecuritySystem::processAlarmTimer() {
-    if (currentState != ALARM_TRIGGERED) {
+    if (securityLogic.getState() != ALARM_TRIGGERED) {
         return;
     }
 
@@ -686,7 +742,7 @@ void SecuritySystem::processAlarmTimer() {
 // ============================================================
 
 void SecuritySystem::processIntrusion(bool active) {
-    if (!active || currentState != ARMED) {
+    if (!active || securityLogic.getState() != ARMED) {
         return;
     }
 
@@ -708,7 +764,7 @@ void SecuritySystem::processIntrusion(bool active) {
 void SecuritySystem::updateGPIO() {
     digitalWrite(
         STATUS_PIN,
-        currentState == DISARMED ? LOW : HIGH
+        securityLogic.getState() == DISARMED ? LOW : HIGH
     );
 }
 
@@ -721,7 +777,7 @@ void SecuritySystem::printStatus() {
     systemOutput.println("========== SYSTEM STATUS ==========");
 
     systemOutput.print("System state: ");
-    printStateName(systemOutput, currentState);
+    printStateName(systemOutput, securityLogic.getState());
     systemOutput.println();
 
     systemOutput.print("GPIO2 output: ");
@@ -736,7 +792,7 @@ void SecuritySystem::printStatus() {
             : "INACTIVE (HIGH)"
     );
 
-    if (currentState == ALARM_TRIGGERED) {
+    if (securityLogic.getState() == ALARM_TRIGGERED) {
         unsigned long elapsed = millis() - alarmStartTime;
 
         unsigned long remaining = 0;
@@ -787,13 +843,13 @@ void SecuritySystem::printStatus() {
     systemOutput.println();
 
     systemOutput.print("Consecutive failed PIN attempts: ");
-    systemOutput.println(failedPinAttempts);
+    systemOutput.println(
+        securityLogic.getFailedAttempts()
+    );
 
     if (isLockoutActive()) {
-        unsigned long elapsed = millis() - lockoutStartTime;
-
         unsigned long remaining =
-            (LOCKOUT_DURATION - elapsed + 999) / 1000;
+            securityLogic.getLockoutRemainingSeconds(millis());
 
         systemOutput.print("PIN lockout: ACTIVE (");
         systemOutput.print(remaining);
@@ -836,6 +892,10 @@ void SecuritySystem::printHelp() {
 
     systemOutput.println(
         "DISARM <PIN>      - Deactivate the security system"
+    );
+
+    systemOutput.println(
+        "CHANGE PIN <OLD> <NEW> - Change security PIN"
     );
 
     systemOutput.println(
